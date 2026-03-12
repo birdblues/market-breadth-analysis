@@ -34,7 +34,7 @@ class FMPDataFetcher:
             raise ValueError('FMP API key is required. Set FMP_API_KEY environment variable.')
 
         self.base_url = 'https://financialmodelingprep.com/api/v3'
-        self.alt_base_url = 'https://financialmodelingprep.com/api/v3'
+        self.stable_base_url = 'https://financialmodelingprep.com/stable'
         self.session = requests.Session()
 
         # Maximum performance rate limiting - 750 calls/minフル活用
@@ -107,7 +107,9 @@ class FMPDataFetcher:
         self.rate_limit_cooldown_until = datetime.now() + timedelta(minutes=duration_minutes)
         logger.warning(f'Rate limiting activated for {duration_minutes} minutes due to 429 error')
 
-    def _make_request(self, endpoint: str, params: dict | None = None, max_retries: int = 3) -> dict | list | None:
+    def _make_request(
+        self, endpoint: str, params: dict | None = None, max_retries: int = 3, use_stable: bool = False
+    ) -> dict | list | None:
         """
         FMP APIへのリクエスト実行（リトライと指数バックオフ付き）
 
@@ -115,6 +117,7 @@ class FMPDataFetcher:
             endpoint: APIエンドポイント
             params: リクエストパラメータ
             max_retries: 最大リトライ回数
+            use_stable: Trueの場合、/stable/ ベースURLを使用
 
         Returns:
             APIレスポンス
@@ -123,7 +126,8 @@ class FMPDataFetcher:
             params = {}
 
         params['apikey'] = self.api_key
-        url = f'{self.base_url}/{endpoint}'
+        base = self.stable_base_url if use_stable else self.base_url
+        url = f'{base}/{endpoint}'
 
         for attempt in range(max_retries + 1):
             # レート制限チェック（軽微または429エラー後の厳格制限）
@@ -136,8 +140,8 @@ class FMPDataFetcher:
                 if response.status_code == 404:
                     logger.debug(f'Endpoint not found (404): {endpoint}')
                     return None
-                elif response.status_code == 403:
-                    logger.warning(f'Access forbidden (403) for {endpoint} - check API plan limits')
+                elif response.status_code in (402, 403):
+                    logger.warning(f'Access denied ({response.status_code}) for {endpoint} - check API plan limits')
                     return None
                 elif response.status_code == 429:
                     # 429エラー発生時：動的レート制限を有効化
@@ -253,7 +257,7 @@ class FMPDataFetcher:
             params = {'from': current_start.strftime('%Y-%m-%d'), 'to': current_end.strftime('%Y-%m-%d')}
 
             logger.info(f'Fetching chunk: {params["from"]} to {params["to"]}')
-            chunk_data = self._make_request('earnings-calendar', params)
+            chunk_data = self._make_request('earnings-calendar', params, use_stable=True)
 
             if chunk_data is None:
                 logger.warning(f'Failed to fetch data for {params["from"]} to {params["to"]}')
@@ -541,7 +545,7 @@ class FMPDataFetcher:
         for symbol in major_symbols:
             try:
                 # Earnings surprises API (available in Starter)
-                symbol_data = self._make_request(f'earnings-surprises/{symbol}')
+                symbol_data = self._make_request('earnings-surprises', {'symbol': symbol}, use_stable=True)
 
                 if symbol_data and isinstance(symbol_data, list):
                     for earning in symbol_data:
@@ -599,14 +603,10 @@ class FMPDataFetcher:
         """
         logger.debug(f'Fetching company profile for {symbol}')
 
-        # Profile data uses v3 API only (removed deprecated stable endpoint)
-        endpoint = f'profile/{symbol}'
-        logger.debug(f'Fetching profile using v3 endpoint: {endpoint}')
-
-        data = self._make_request(endpoint)
+        data = self._make_request('profile', {'symbol': symbol}, use_stable=True)
 
         if data and isinstance(data, list) and len(data) > 0:
-            logger.debug('Successfully fetched profile using v3 endpoint')
+            logger.debug(f'Successfully fetched profile for {symbol}')
             return data[0]  # type: ignore[no-any-return]
 
         logger.warning(f'Failed to fetch company profile for {symbol}')
@@ -724,32 +724,11 @@ class FMPDataFetcher:
         """
         logger.debug(f'Fetching historical price data for {symbol} from {from_date} to {to_date}')
 
-        # Try different endpoint formats for FMP API v3 (removed deprecated /stable/ endpoints)
-        endpoints_to_try = [
-            # API v3 endpoints only
-            ('v3', f'historical-price-full/{symbol}'),
-            ('v3', f'historical-daily-prices/{symbol}'),
-        ]
+        # Use stable endpoint: /stable/historical-price-eod/full?symbol=XXX
+        params = {'from': from_date, 'to': to_date, 'symbol': symbol}
 
-        params = {'from': from_date, 'to': to_date}
-
-        data = None
-        successful_endpoint = None
-
-        for api_version, endpoint in endpoints_to_try:
-            # All endpoints now use v3 API
-            logger.debug(f'Trying {api_version} endpoint: {endpoint}')
-
-            # 最大パフォーマンスで実行
-            data = self._make_request(endpoint, params, max_retries=3)
-
-            if data is not None:
-                successful_endpoint = f'{api_version}/{endpoint}'
-                logger.debug(f'Successfully fetched data using: {successful_endpoint}')
-                break
-            else:
-                logger.debug(f'Endpoint failed: {api_version}/{endpoint}')
-                # エンドポイント間の固定待機を削除（動的制限で管理）
+        logger.debug(f'Fetching historical prices for {symbol} via stable endpoint')
+        data = self._make_request('historical-price-eod/full', params, max_retries=3, use_stable=True)
 
         if data is None:
             logger.warning(f'Failed to fetch historical price data for {symbol} using all available endpoints')
@@ -782,19 +761,45 @@ class FMPDataFetcher:
         """
         logger.debug('Fetching S&P 500 constituents')
 
-        data = self._make_request('sp500_constituent')
+        data = self._make_request('sp500-constituent', use_stable=True)
 
-        if data is None:
-            logger.warning('Failed to fetch S&P 500 constituents')
-            return []
-
-        # Extract symbols from constituent data
-        symbols = []
-        if isinstance(data, list):
+        if data and isinstance(data, list):
             symbols = [item.get('symbol', '') for item in data if item.get('symbol')]
+            if symbols:
+                logger.info(f'Retrieved {len(symbols)} S&P 500 symbols from FMP')
+                return symbols
 
-        logger.info(f'Retrieved {len(symbols)} S&P 500 symbols')
-        return symbols
+        # Fallback: Wikipedia
+        logger.warning('FMP sp500-constituent failed, trying Wikipedia fallback')
+        symbols = self._fetch_sp500_from_wikipedia()
+        if symbols:
+            logger.info(f'Retrieved {len(symbols)} S&P 500 symbols from Wikipedia')
+            return symbols
+
+        logger.warning('Failed to fetch S&P 500 constituents from all sources')
+        return []
+
+    def _fetch_sp500_from_wikipedia(self) -> list[str]:
+        """WikipediaからS&P 500構成銘柄を取得（フォールバック）"""
+        try:
+            url = 'https://en.wikipedia.org/wiki/List_of_S%26P_500_companies'
+            resp = requests.get(url, headers={'User-Agent': 'MarketBreadthAnalyzer/1.0'}, timeout=30)
+            resp.raise_for_status()
+            from io import StringIO
+
+            tables = pd.read_html(StringIO(resp.text))
+            if not tables:
+                return []
+            df = tables[0]
+            symbols = sorted(
+                str(row.get('Symbol', '')).strip().replace('.', '-')
+                for _, row in df.iterrows()
+                if row.get('Symbol')
+            )
+            return [s for s in symbols if s]
+        except Exception as e:
+            logger.warning(f'Wikipedia fallback failed: {e}')
+            return []
 
     def get_mid_small_cap_symbols(self, min_market_cap: float = 1e9, max_market_cap: float = 50e9) -> list[str]:
         """
@@ -816,19 +821,7 @@ class FMPDataFetcher:
             'limit': 3000,  # 大きめの制限を設定
         }
 
-        # Try different endpoints
-        endpoints_to_try = [
-            'stock_screener',  # 正しいエンドポイント名
-            'screener',  # 代替エンドポイント
-            'stock-screener',  # 元のエンドポイント
-        ]
-
-        data = None
-        for endpoint in endpoints_to_try:
-            data = self._make_request(endpoint, params)
-            if data is not None:
-                logger.debug(f'Successfully used endpoint: {endpoint}')
-                break
+        data = self._make_request('stock-screener', params, use_stable=True)
 
         if data is None:
             logger.warning('Stock screener API not available, using fallback method')
